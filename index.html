@@ -1376,9 +1376,76 @@
         display: none;
       }
     }
+    /* ---- Opening gate: one big play button, nothing runs until pressed ---- */
+    #gate {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 44%, #171b2a 0%, #0a0c14 54%, #04050a 100%);
+      transition: opacity 640ms var(--ease-apple);
+    }
+    #gate.gone {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #gatePlay {
+      position: relative;
+      width: min(38vmin, 200px);
+      height: min(38vmin, 200px);
+      padding: 0;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 250, 240, 0.28);
+      background: radial-gradient(circle at 34% 28%, rgba(255, 255, 255, 0.24), rgba(26, 29, 44, 0.62) 58%, rgba(9, 11, 18, 0.82));
+      color: #fffaf0;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 0 0 1px rgba(255, 223, 125, 0.12), 0 28px 74px rgba(0, 0, 0, 0.62), 0 0 78px var(--accent-glow);
+      transition: transform 420ms var(--ease-spring), box-shadow 420ms var(--ease-apple);
+      animation: gateBreath 3.6s ease-in-out infinite;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    #gatePlay svg {
+      width: 44%;
+      height: 44%;
+      fill: currentColor;
+      margin-left: 9%;
+      filter: drop-shadow(0 0 20px rgba(255, 223, 125, 0.6));
+    }
+    #gatePlay:hover {
+      transform: scale(1.06);
+      box-shadow: 0 0 0 1px rgba(255, 223, 125, 0.24), 0 32px 84px rgba(0, 0, 0, 0.64), 0 0 128px var(--accent-glow);
+    }
+    #gatePlay:active {
+      transform: scale(0.96);
+    }
+    #gatePlay:focus-visible {
+      outline: 2px solid rgba(255, 223, 125, 0.85);
+      outline-offset: 12px;
+    }
+    @keyframes gateBreath {
+      0%, 100% { box-shadow: 0 0 0 1px rgba(255, 223, 125, 0.12), 0 28px 74px rgba(0, 0, 0, 0.62), 0 0 68px var(--accent-glow); }
+      50%      { box-shadow: 0 0 0 1px rgba(255, 223, 125, 0.22), 0 28px 74px rgba(0, 0, 0, 0.62), 0 0 132px var(--accent-glow); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #gatePlay { animation: none; }
+    }
   </style>
 </head>
 <body>
+  <!-- Opening gate. The page is covered by this until it is pressed, so nothing
+       moves and no sound plays beforehand. The press doubles as the user gesture
+       browsers require before audio may start. -->
+  <div id="gate">
+    <button type="button" id="gatePlay" aria-label="Enter">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+    </button>
+  </div>
   <div id="canvasContainer"></div>
   <div id="vignetteOverlay"></div>
   <canvas id="overlayFxCanvas"></canvas>
@@ -2038,17 +2105,7 @@
           }
         }
 
-        function isRunning() {
-          return !!ctx && ctx.state === 'running';
-        }
-
-        // Open the audio context without turning sound on, so the icon keeps
-        // telling the truth until we know a note will actually be audible.
-        function prime() {
-          ensureCtx();
-        }
-
-        return { unlockAndEnable, toggle, playFoley, startCarol, stopCarol, isRunning, prime };
+        return { unlockAndEnable, toggle, playFoley, startCarol, stopCarol };
       })();
 
       // =========================================================================
@@ -4382,72 +4439,81 @@
         }
       }
 
+      // The real recording when it is there: bgm.mp3 sitting next to index.html.
+      // The synth tune stays underneath as a fallback, so the page is never
+      // silent just because the audio file did not come along.
+      const bgmAudio = new Audio('bgm.mp3');
+      bgmAudio.loop = true;
+      bgmAudio.preload = 'auto';
+      let bgmFileBroken = false;
+      let synthRunning = false;
+
+      function startSynthBgm() {
+        synthRunning = true;
+        SoundEngine.unlockAndEnable();
+        SoundEngine.startCarol(onCarolNote);
+      }
+
+      bgmAudio.addEventListener('error', () => {
+        bgmFileBroken = true;
+        if (state.autoConcert && !synthRunning) startSynthBgm();
+      });
+
       function startConcert() {
         state.autoConcert = true;
         autoConcertBtn.classList.add('active');
-        SoundEngine.startCarol(onCarolNote);
+        if (bgmFileBroken) {
+          startSynthBgm();
+          return;
+        }
+        const played = bgmAudio.play();
+        if (played && played.catch) {
+          // Autoplay being blocked is fine, the next gesture retries. Only a file
+          // that cannot be decoded should switch us to the synth tune.
+          played.catch(() => { if (bgmFileBroken) startSynthBgm(); });
+        }
       }
 
       function stopConcert() {
         state.autoConcert = false;
         autoConcertBtn.classList.remove('active');
+        bgmAudio.pause();
+        synthRunning = false;
         SoundEngine.stopCarol();
       }
 
       autoConcertBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         SoundEngine.unlockAndEnable();
-        disarmBgm();
         if (state.autoConcert) stopConcert();
         else startConcert();
         pulseAura();
       });
 
-      // Browsers refuse to start audio before a gesture, so the song begins on
-      // the first tap, click, key press or wheel anywhere.
-      let bgmArmed = true;
-      const BGM_EVENTS = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'click', 'wheel'];
-
-      function disarmBgm() {
-        if (!bgmArmed) return;
-        bgmArmed = false;
-        BGM_EVENTS.forEach((type) => window.removeEventListener(type, startBgmOnGesture, true));
-      }
-
-      function startBgmOnGesture(e) {
-        if (!bgmArmed) return;
-        const target = e && e.target;
-        // The two sound controls start and stop the song on their own.
-        if (target && autoConcertBtn.contains(target)) return;
-        if (target && soundToggleBtn && soundToggleBtn.contains(target)) return;
-        disarmBgm();
-        SoundEngine.unlockAndEnable();
-        if (!state.autoConcert) startConcert();
-      }
-
-      BGM_EVENTS.forEach((type) => window.addEventListener(type, startBgmOnGesture, true));
-
-      // Best-effort autoplay: try to open audio without a gesture. If the browser
-      // lets us through, the song is already going by the time the page is drawn;
-      // otherwise the first gesture above starts it. The icon is only lit once a
-      // note is genuinely about to be audible.
-      SoundEngine.prime();
-      setTimeout(() => {
-        if (!SoundEngine.isRunning()) return;
-        disarmBgm();
-        SoundEngine.unlockAndEnable();
-        if (!state.autoConcert) startConcert();
-      }, 200);
-
       soundToggleBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         wakeUI();
         const soundOn = SoundEngine.toggle();
-        disarmBgm();
         // The icon starts out muted, so turning the sound on also starts the song.
         if (soundOn && !state.autoConcert) startConcert();
+        if (!soundOn && state.autoConcert) stopConcert();
         pulseAura();
       });
+
+      // Pressing the gate is the only interaction that opens the page, and that
+      // same press is the gesture browsers want before audio is allowed.
+      const gate = document.getElementById('gate');
+      const gatePlay = document.getElementById('gatePlay');
+      if (gate && gatePlay) {
+        gatePlay.addEventListener('click', (e) => {
+          e.stopPropagation();
+          gate.classList.add('gone');
+          setTimeout(() => gate.remove(), 720);
+          SoundEngine.unlockAndEnable();
+          startConcert();
+          pulseAura();
+        });
+      }
 
       // Breath / Wind Gust Sensor
       let breathStream = null;
