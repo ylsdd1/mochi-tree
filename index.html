@@ -1822,12 +1822,49 @@
       // 2. Synthesized Mochi Foley + Celesta Audio Engine
       // =========================================================================
       const PENTATONIC_HZ = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00, 1046.50, 1174.66];
-      const CAROL_MELODY = [4, 4, 4, 4, 4, 4, 4, 6, 0, 2, 4, 5, 5, 5, 5, 4, 4, 4, 2, 2, 4, 2, 6];
+
+      // --- Jingle Bells (public domain, 1857) -------------------------------
+      // Notes are [name | null, beats]; null is a rest. One shared beat unit
+      // drives the loop, so the tempo lives in a single place.
+      const CAROL_SEMITONE = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+
+      function carolHz(name) {
+        const m = /^([A-G])([#b]?)(-?\d)$/.exec(name || '');
+        if (!m) return 0;
+        const semitone = CAROL_SEMITONE[m[1]] + (m[2] === '#' ? 1 : (m[2] === 'b' ? -1 : 0));
+        const midi = (parseInt(m[3], 10) + 1) * 12 + semitone;
+        return 440 * Math.pow(2, (midi - 69) / 12);
+      }
+
+      const CAROL = {
+        bpm: 168,
+        notes: [
+          ['E4', 1], ['E4', 1], ['E4', 2],
+          ['E4', 1], ['E4', 1], ['E4', 2],
+          ['E4', 1], ['G4', 1], ['C4', 1.5], ['D4', 0.5],
+          ['E4', 4],
+          ['F4', 1], ['F4', 1], ['F4', 1.5], ['F4', 0.5],
+          ['F4', 1], ['E4', 1], ['E4', 1], ['E4', 0.5], ['E4', 0.5],
+          ['E4', 1], ['D4', 1], ['D4', 1], ['E4', 1],
+          ['D4', 2], ['G4', 2],
+          ['E4', 1], ['E4', 1], ['E4', 2],
+          ['E4', 1], ['E4', 1], ['E4', 2],
+          ['E4', 1], ['G4', 1], ['C4', 1.5], ['D4', 0.5],
+          ['E4', 4],
+          ['F4', 1], ['F4', 1], ['F4', 1.5], ['F4', 0.5],
+          ['F4', 1], ['E4', 1], ['E4', 1], ['E4', 0.5], ['E4', 0.5],
+          ['G4', 1], ['G4', 1], ['F4', 1], ['D4', 1],
+          ['C4', 4],
+          [null, 2]
+        ]
+      };
 
       const SoundEngine = (() => {
         let ctx = null;
         let enabled = false;
-        let carolCursor = 0;
+        let carolPos = 0;
+        let carolTimer = null;
+        let carolOn = false;
 
         function ensureCtx() {
           if (!ctx) {
@@ -1861,8 +1898,9 @@
           return enabled;
         }
 
-        function playFoley(kind, pitchNorm = 0.5) {
+        function playFoley(kind, pitchNorm = 0.5, opts) {
           if (!enabled) return;
+          const extra = opts || {};
           const ac = ensureCtx();
           if (!ac) return;
           const now = ac.currentTime;
@@ -1917,7 +1955,9 @@
               osc.stop(now + 0.28);
             } else if (kind === 'celesta') {
               const idx = clamp(Math.floor(pitchNorm * PENTATONIC_HZ.length), 0, PENTATONIC_HZ.length - 1);
-              const freq = PENTATONIC_HZ[idx];
+              const freq = extra.hz || PENTATONIC_HZ[idx];
+              const peak = extra.gain || 0.052;
+              const ring = Math.max(0.34, extra.dur || 0.62);
               const osc = ac.createOscillator();
               const overtone = ac.createOscillator();
               const gain = ac.createGain();
@@ -1925,15 +1965,17 @@
               overtone.type = 'triangle';
               osc.frequency.setValueAtTime(freq, now);
               overtone.frequency.setValueAtTime(freq * 2, now);
-              gain.gain.setValueAtTime(0.052, now);
-              gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.60);
+              // Short soft attack avoids a click, then a long celesta tail.
+              gain.gain.setValueAtTime(0.0001, now);
+              gain.gain.exponentialRampToValueAtTime(peak, now + 0.012);
+              gain.gain.exponentialRampToValueAtTime(0.0008, now + ring);
               osc.connect(gain);
               overtone.connect(gain);
               gain.connect(ac.destination);
               osc.start(now);
               overtone.start(now);
-              osc.stop(now + 0.62);
-              overtone.stop(now + 0.62);
+              osc.stop(now + ring + 0.03);
+              overtone.stop(now + ring + 0.03);
             } else if (kind === 'reveal') {
               [523.25, 659.25, 783.99, 1046.50].forEach((freq, i) => {
                 const osc = ac.createOscillator();
@@ -1950,13 +1992,53 @@
           } catch (_) {}
         }
 
-        function playCarolStep() {
-          const noteIdx = CAROL_MELODY[carolCursor % CAROL_MELODY.length];
-          carolCursor += 1;
-          playFoley('celesta', noteIdx / PENTATONIC_HZ.length);
+        // Walks Jingle Bells note by note and loops, with a short breath at the
+        // end. The timer keeps ticking while muted, so unmuting resumes in place.
+        function carolTick(onNote) {
+          if (!carolOn) return;
+          const beatMs = 60000 / CAROL.bpm;
+
+          if (carolPos >= CAROL.notes.length) {
+            carolPos = 0;
+            carolTimer = setTimeout(() => carolTick(onNote), Math.round(beatMs * 2));
+            return;
+          }
+
+          const entry = CAROL.notes[carolPos];
+          carolPos += 1;
+
+          const beats = Math.max(0.05, entry[1] || 1);
+          const name = entry[0];
+          if (name) {
+            const hz = carolHz(name);
+            if (hz > 0) {
+              const dur = clamp((beats * beatMs) / 1000 * 1.35, 0.30, 1.80);
+              playFoley('celesta', 0.5, { hz, dur, gain: 0.075 });
+              if (onNote) onNote(name);
+            }
+          }
+
+          carolTimer = setTimeout(() => carolTick(onNote), Math.round(beats * beatMs));
         }
 
-        return { unlockAndEnable, toggle, playFoley, playCarolStep };
+        function startCarol(onNote) {
+          ensureCtx();
+          stopCarol();
+          carolOn = true;
+          carolPos = 0;
+          carolTick(onNote);
+        }
+
+        function stopCarol() {
+          carolOn = false;
+          if (carolTimer) {
+            clearTimeout(carolTimer);
+            clearInterval(carolTimer);
+            carolTimer = null;
+          }
+        }
+
+        return { unlockAndEnable, toggle, playFoley, startCarol, stopCarol };
       })();
 
       // =========================================================================
@@ -4274,29 +4356,66 @@
       });
 
       const autoConcertBtn = document.getElementById('autoConcertBtn');
+      const soundToggleBtn = document.getElementById('soundToggle');
+
+      // Shared Christmas-BGM player, used by both the auto-start and the button.
+      let lastPoke = 0;
+      function onCarolNote() {
+        // Nudge a frog on the beat, throttled so fast runs don't thrash.
+        const t = performance.now();
+        if (t - lastPoke < 320) return;
+        lastPoke = t;
+        const pick = mochiItems[Math.floor(Math.random() * mochiItems.length)];
+        if (pick) {
+          pick.squishVel -= 2.8;
+          pick.velZ += 2.0;
+        }
+      }
+
+      function startConcert() {
+        state.autoConcert = true;
+        autoConcertBtn.classList.add('active');
+        SoundEngine.startCarol(onCarolNote);
+      }
+
+      function stopConcert() {
+        state.autoConcert = false;
+        autoConcertBtn.classList.remove('active');
+        SoundEngine.stopCarol();
+      }
+
       autoConcertBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         SoundEngine.unlockAndEnable();
-        state.autoConcert = !state.autoConcert;
-        autoConcertBtn.classList.toggle('active', state.autoConcert);
-        if (state.concertTimer) {
-          clearInterval(state.concertTimer);
-          state.concertTimer = null;
-        }
-        if (state.autoConcert) {
-          SoundEngine.playCarolStep();
-          state.concertTimer = setInterval(() => {
-            if (!state.autoConcert) return;
-            SoundEngine.playCarolStep();
-            const pick = mochiItems[Math.floor(Math.random() * mochiItems.length)];
-            if (pick) {
-              pick.squishVel -= 2.8;
-              pick.velZ += 2.0;
-            }
-          }, 390);
-        }
+        disarmBgm();
+        if (state.autoConcert) stopConcert();
+        else startConcert();
         pulseAura();
       });
+
+      // Browsers refuse to start audio before a gesture, so the carols begin on
+      // the first tap, click or key press anywhere -- no need to find the button.
+      let bgmArmed = true;
+      const BGM_EVENTS = ['pointerdown', 'keydown', 'touchstart'];
+
+      function disarmBgm() {
+        if (!bgmArmed) return;
+        bgmArmed = false;
+        BGM_EVENTS.forEach((type) => window.removeEventListener(type, startBgmOnGesture, true));
+      }
+
+      function startBgmOnGesture(e) {
+        if (!bgmArmed) return;
+        const target = e && e.target;
+        if (target && autoConcertBtn.contains(target)) return;
+        disarmBgm();
+        // First thing the visitor did was reach for the mute control: respect it.
+        if (target && soundToggleBtn && soundToggleBtn.contains(target)) return;
+        SoundEngine.unlockAndEnable();
+        if (!state.autoConcert) startConcert();
+      }
+
+      BGM_EVENTS.forEach((type) => window.addEventListener(type, startBgmOnGesture, true));
 
       document.getElementById('soundToggle').addEventListener('click', (e) => {
         e.stopPropagation();
