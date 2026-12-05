@@ -3607,6 +3607,22 @@
         photoCards.push(cardObj);
       }
 
+      // Default artwork: the eight bundled photos, painted straight over the
+      // generated colour patches. Anything uploaded at runtime replaces them.
+      const defaultPhotoLoader = new THREE.TextureLoader();
+      photoCards.forEach((card) => {
+        defaultPhotoLoader.load(
+          `photos/p${card.index + 1}.jpg`,
+          (tex) => {
+            tex.encoding = THREE.sRGBEncoding;
+            card.photoMat.map = tex;
+            card.photoMat.needsUpdate = true;
+          },
+          undefined,
+          () => {}   // stay on the generated art if a file is missing
+        );
+      });
+
       // 3D Wax-Sealed Greeting Envelopes
       const greetingCards3D = [];
       const greetingCardHits = [];
@@ -5442,7 +5458,9 @@
             dummyObj.position.copy(pc.root.position);
             dummyObj.lookAt(camera.position);
             pc.root.quaternion.slerp(dummyObj.quaternion, Math.min(1, dt * 6));
-            const targetSc = state.nebulaBlend > 0.3 ? 0.86 : 0.22;
+            // Tree mode hangs them smaller than the nebula ring; 0.33 reads
+            // clearly at a glance without crowding the branches.
+            const targetSc = state.nebulaBlend > 0.3 ? 0.86 : 0.33;
             pc.curScale = lerp(pc.curScale, targetSc, Math.min(1, dt * 6));
           }
           pc.root.scale.setScalar(pc.curScale);
