@@ -2038,7 +2038,17 @@
           }
         }
 
-        return { unlockAndEnable, toggle, playFoley, startCarol, stopCarol };
+        function isRunning() {
+          return !!ctx && ctx.state === 'running';
+        }
+
+        // Open the audio context without turning sound on, so the icon keeps
+        // telling the truth until we know a note will actually be audible.
+        function prime() {
+          ensureCtx();
+        }
+
+        return { unlockAndEnable, toggle, playFoley, startCarol, stopCarol, isRunning, prime };
       })();
 
       // =========================================================================
@@ -4393,10 +4403,10 @@
         pulseAura();
       });
 
-      // Browsers refuse to start audio before a gesture, so the carols begin on
-      // the first tap, click or key press anywhere -- no need to find the button.
+      // Browsers refuse to start audio before a gesture, so the song begins on
+      // the first tap, click, key press or wheel anywhere.
       let bgmArmed = true;
-      const BGM_EVENTS = ['pointerdown', 'keydown', 'touchstart'];
+      const BGM_EVENTS = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'click', 'wheel'];
 
       function disarmBgm() {
         if (!bgmArmed) return;
@@ -4407,20 +4417,35 @@
       function startBgmOnGesture(e) {
         if (!bgmArmed) return;
         const target = e && e.target;
+        // The two sound controls start and stop the song on their own.
         if (target && autoConcertBtn.contains(target)) return;
-        disarmBgm();
-        // First thing the visitor did was reach for the mute control: respect it.
         if (target && soundToggleBtn && soundToggleBtn.contains(target)) return;
+        disarmBgm();
         SoundEngine.unlockAndEnable();
         if (!state.autoConcert) startConcert();
       }
 
       BGM_EVENTS.forEach((type) => window.addEventListener(type, startBgmOnGesture, true));
 
-      document.getElementById('soundToggle').addEventListener('click', (e) => {
+      // Best-effort autoplay: try to open audio without a gesture. If the browser
+      // lets us through, the song is already going by the time the page is drawn;
+      // otherwise the first gesture above starts it. The icon is only lit once a
+      // note is genuinely about to be audible.
+      SoundEngine.prime();
+      setTimeout(() => {
+        if (!SoundEngine.isRunning()) return;
+        disarmBgm();
+        SoundEngine.unlockAndEnable();
+        if (!state.autoConcert) startConcert();
+      }, 200);
+
+      soundToggleBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         wakeUI();
-        SoundEngine.toggle();
+        const soundOn = SoundEngine.toggle();
+        disarmBgm();
+        // The icon starts out muted, so turning the sound on also starts the song.
+        if (soundOn && !state.autoConcert) startConcert();
         pulseAura();
       });
 
